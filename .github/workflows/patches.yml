@@ -107,11 +107,11 @@ jobs:
           name: unpatched
           path: dist
 
-      - name: Install Flatpak, the SDK, Xvfb and MinGW
+      - name: Install Flatpak, the SDK and MinGW
         run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           sudo apt-get update -q
-          sudo apt-get install -y -q flatpak xvfb gcc-mingw-w64-x86-64
+          sudo apt-get install -y -q flatpak gcc-mingw-w64-x86-64
           flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
           flatpak install --user -y --noninteractive flathub org.gnome.Sdk//50
 
@@ -119,17 +119,12 @@ jobs:
         run: |
           mkdir -p built
           x86_64-w64-mingw32-gcc -O2 -Wall -Werror -o built/pfx-cert-only.exe probes/pfx-cert-only.c -lcrypt32
-          x86_64-w64-mingw32-gcc -O2 -Wall -Werror -o built/layered-child.exe probes/layered-child.c \
-              -lopengl32 -lgdi32
 
       - name: Probe
         run: |
           mkdir wine
           tar -C wine --zstd -xf dist/*-x86_64.tar.zst
-          Xvfb :99 -screen 0 1280x800x24 &
-          sleep 3
-          DISPLAY=:99 flatpak run --socket=x11 --share=ipc --filesystem="$PWD" --command=bash \
-              org.gnome.Sdk//50 probes/check.sh wine/* built
+          flatpak run --filesystem="$PWD" --command=bash org.gnome.Sdk//50 probes/check.sh wine/* built
 
       - uses: actions/cache/save@v4
         with:

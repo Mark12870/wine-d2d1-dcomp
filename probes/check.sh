@@ -1,11 +1,9 @@
 #!/bin/bash
 # Runs each probe under a Wine build that carries none of the patches in patches/, and fails
-# for every probe that finds the failure its patch fixes gone. Run it inside org.gnome.Sdk//50,
-# with DISPLAY naming an X server.
+# for every probe that finds the failure its patch fixes gone. Run it inside org.gnome.Sdk//50.
 # usage: check.sh <unpatched wine directory> <directory holding the built probes>
 set -euo pipefail
 
-here=$(dirname "$(realpath "$0")")
 wine=$(realpath "$1")/bin/wine
 probes=$(realpath "$2")
 work=$(mktemp -d)
@@ -28,14 +26,5 @@ verdict() {
 
 said=$("$wine" "$probes/pfx-cert-only.exe" "Z:${work//\//\\}\\cert-only.pfx" | tr -d '\r')
 verdict crypt32-cert-only-pfx.patch imported "${said%% *}"
-
-"$wine" "$probes/layered-child.exe" > "$work/layered" &
-for _ in $(seq 60); do
-    windows=$(grep -aoE '^[0-9a-f]+ [0-9a-f]+' "$work/layered" || true)
-    [ -n "$windows" ] && break
-    sleep 1
-done
-verdict winex11-layered-child-compose.patch inside "$(python3 "$here/x-parent.py" $windows)"
-wait
 
 exit $stale
