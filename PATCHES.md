@@ -1,11 +1,10 @@
 # Wine patches
 
 `build.sh` applies every file in `patches/` to the giang17/wine checkout before it configures, and
-adds the files to the source archive it ships. A build that carries patches is named `-p<n>`, where
-`n` counts the commits that changed `patches/`. Each section below says what would make the patch
-unnecessary, and a probe in `probes/` tells when it has: the Patches workflow builds giang17/wine
-without the patches, and `probes/check.sh` fails, naming the patch, once a probe finds the failure
-gone.
+adds the files to the source archive it ships. Each section below says what would make the patch
+unnecessary, and a probe in `probes/` tells when it has: when `upstream-commit` moves, build that
+commit without the patches, and `probes/check.sh` fails, naming the patch, once a probe finds the
+failure gone.
 
 Before a patch is written or changed, compare `upstream-commit` with the head of giang17's
 `d2d1-dcomp-11.0`: a newer head may fix the failure itself, retire an existing patch, or no longer
