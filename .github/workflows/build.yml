@@ -49,18 +49,34 @@ jobs:
           commit=$(git -C src rev-parse "${WANTED:-HEAD}^{commit}")
           described=$(git -C src describe --tags --match 'wine-*' "$commit")
           short=${described%-g*}
-          version=wine-d2d1-dcomp-${short#wine-}
-          level=$(git rev-list --count HEAD -- patches)
-          if [ "$level" -gt 0 ]; then
-              version=$version-p$level
-          fi
-          released=false
-          if notes=$(gh release view "$version" --repo "$GITHUB_REPOSITORY" --json body --jq .body 2>/dev/null); then
-              if [[ "$notes" != *"$commit"* ]]; then
-                  echo "::error::$version is already released from another commit; was the branch rewritten?"
-                  exit 1
+          base=wine-d2d1-dcomp-${short#wine-}
+          patches=$(git rev-parse HEAD:patches 2>/dev/null || echo none)
+          version=
+          last=0
+          while read -r tag; do
+              case "$tag" in
+                  "$base") build=1 ;;
+                  "$base"-p*) build=${tag#"$base"-p} ;;
+                  *) continue ;;
+              esac
+              [[ "$build" =~ ^[0-9]+$ ]] || continue
+              if [ "$build" -gt "$last" ]; then
+                  last=$build
               fi
-              released=true
+              notes=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json body --jq .body)
+              built=$(grep -oE 'tree/[0-9a-f]{40}/patches' <<< "$notes" | cut -d/ -f2 || true)
+              if [[ "$notes" == *"$commit"* ]] \
+                  && [ "$(git rev-parse "$built:patches" 2>/dev/null || echo none)" = "$patches" ]; then
+                  version=$tag
+              fi
+          done < <(gh release list --repo "$GITHUB_REPOSITORY" --limit 1000 --json tagName --jq '.[].tagName')
+          released=true
+          if [ -z "$version" ]; then
+              released=false
+              version=$base
+              if [ "$last" -gt 0 ]; then
+                  version=$base-p$((last + 1))
+              fi
           fi
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
@@ -92,11 +108,13 @@ jobs:
           git -C src checkout --quiet "$COMMIT"
 
       - name: Build
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
         run: |
           mkdir -p tmp dist
           chmod a+rwx tmp dist
           flatpak run --filesystem="$PWD" --env=TMPDIR="$PWD/tmp" --command=bash org.gnome.Sdk//50 \
-              ./build.sh src dist
+              ./build.sh src dist "$VERSION"
 
       - uses: actions/upload-artifact@v7
         with:

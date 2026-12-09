@@ -1,7 +1,7 @@
 #!/bin/bash
 # Builds giang17/wine into a relocatable runner. Run it inside org.gnome.Sdk//50 with the
 # org.freedesktop.Sdk.Extension.llvm20 extension installed.
-# usage: build.sh <wine source checkout> <output directory>
+# usage: build.sh <wine source checkout> <output directory> [name]
 set -euo pipefail
 
 source=$(realpath "$1")
@@ -11,11 +11,7 @@ export PATH=/usr/lib/sdk/llvm20/bin:$PATH
 
 version=$(git -C "$source" describe --tags --match 'wine-*' HEAD)
 short=${version%-g*}
-name=wine-d2d1-dcomp-${short#wine-}
-level=$(git -c safe.directory="$here" -C "$here" rev-list --count HEAD -- patches)
-if [ "$level" -gt 0 ]; then
-    name=$name-p$level
-fi
+name=${3:-wine-d2d1-dcomp-${short#wine-}}
 shopt -s nullglob
 patches=("$here"/patches/*.patch)
 if [ ${#patches[@]} -gt 0 ]; then
