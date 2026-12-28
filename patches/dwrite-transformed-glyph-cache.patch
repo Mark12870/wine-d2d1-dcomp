@@ -1,0 +1,99 @@
+diff --git a/dlls/dwrite/font.c b/dlls/dwrite/font.c
+index bb0524b..82f922b 100644
+--- a/dlls/dwrite/font.c
++++ b/dlls/dwrite/font.c
+@@ -55,6 +55,7 @@ struct cache_key
+     unsigned short no_bitmap;
+     /* An aliased bitmap has 1 bit per pixel and another pitch. */
+     unsigned short aliased;
++    MATRIX_2X2 m;
+ };
+ 
+ struct cache_entry
+@@ -102,7 +103,7 @@ static struct cache_entry * fontface_get_cache_entry(struct dwrite_fontface *fon
+ 
+         size += sizeof(*entry);
+ 
+-        if ((fontface->cache.size + size > fontface->cache.max_size) && !list_empty(&fontface->cache.mru))
++        while ((fontface->cache.size + size > fontface->cache.max_size) && !list_empty(&fontface->cache.mru))
+         {
+             old_entry = LIST_ENTRY(list_tail(&fontface->cache.mru), struct cache_entry, mru);
+             fontface->cache.size -= (old_entry->bitmap_size + sizeof(*old_entry));
+@@ -119,7 +120,7 @@ static struct cache_entry * fontface_get_cache_entry(struct dwrite_fontface *fon
+             return NULL;
+         }
+ 
+-        fontface->cache.size += size;
++        fontface->cache.size += sizeof(*entry);
+         fontface->cache.entries++;
+     }
+     else
+@@ -134,7 +135,7 @@ static struct cache_entry * fontface_get_cache_entry(struct dwrite_fontface *fon
+ static int fontface_get_glyph_advance(struct dwrite_fontface *fontface, float fontsize, unsigned short glyph,
+         unsigned short mode, BOOL *has_contours)
+ {
+-    struct cache_key key = { .size = fontsize, .glyph = glyph, .mode = mode };
++    struct cache_key key = { .size = fontsize, .glyph = glyph, .mode = mode, .m = identity_2x2 };
+     struct get_glyph_advance_params params;
+     struct cache_entry *entry;
+     unsigned int value;
+@@ -183,15 +184,10 @@ void dwrite_fontface_get_glyph_bbox(IDWriteFontFace *iface, BOOL lcd, BOOL no_bi
+     params.no_bitmap = !!no_bitmap;
+     params.emsize = bitmap->emsize;
+     matrix_2x2_from_dwrite_matrix(&params.m, bitmap->m ? bitmap->m : &identity);
++    key.m = params.m;
+ 
+     EnterCriticalSection(&fontface->cs);
+-    /* For now bypass cache for transformed cases. */
+-    if (bitmap->m && memcmp(&params.m, &identity_2x2, sizeof(params.m)))
+-    {
+-        params.bbox = &bitmap->bbox;
+-        UNIX_CALL(get_glyph_bbox, &params);
+-    }
+-    else if ((entry = fontface_get_cache_entry(fontface, 0, &key)))
++    if ((entry = fontface_get_cache_entry(fontface, 0, &key)))
+     {
+         if (!entry->has_bbox)
+         {
+@@ -279,14 +275,10 @@ static HRESULT dwrite_fontface_get_glyph_bitmap(struct dwrite_fontface *fontface
+     params.bitmap = bitmap->buf;
+     params.is_1bpp = is_1bpp;
+     matrix_2x2_from_dwrite_matrix(&params.m, bitmap->m ? bitmap->m : &identity);
++    key.m = params.m;
+ 
+     EnterCriticalSection(&fontface->cs);
+-    /* For now bypass cache for transformed cases. */
+-    if (bitmap->m && memcmp(&params.m, &identity_2x2, sizeof(params.m)))
+-    {
+-        UNIX_CALL(get_glyph_bitmap, &params);
+-    }
+-    else if ((entry = fontface_get_cache_entry(fontface, bitmap_size, &key)))
++    if ((entry = fontface_get_cache_entry(fontface, bitmap_size, &key)))
+     {
+         if (entry->has_bitmap)
+         {
+@@ -297,9 +289,12 @@ static HRESULT dwrite_fontface_get_glyph_bitmap(struct dwrite_fontface *fontface
+             params.is_1bpp = &_1bpp;
+             UNIX_CALL(get_glyph_bitmap, &params);
+ 
+-            entry->bitmap_size = bitmap_size;
+-            if ((entry->bitmap = malloc(entry->bitmap_size)))
+-                memcpy(entry->bitmap, bitmap->buf, entry->bitmap_size);
++            if ((entry->bitmap = malloc(bitmap_size)))
++            {
++                memcpy(entry->bitmap, bitmap->buf, bitmap_size);
++                entry->bitmap_size = bitmap_size;
++                fontface->cache.size += bitmap_size;
++            }
+             entry->is_1bpp = !!_1bpp;
+             entry->has_bitmap = 1;
+         }
+@@ -323,7 +318,7 @@ static int fontface_cache_compare(const void *k, const struct wine_rb_entry *e)
+     if (key->lcd != key2->lcd) return (int)key->lcd - (int)key2->lcd;
+     if (key->no_bitmap != key2->no_bitmap) return (int)key->no_bitmap - (int)key2->no_bitmap;
+     if (key->aliased != key2->aliased) return (int)key->aliased - (int)key2->aliased;
+-    return 0;
++    return memcmp(&key->m, &key2->m, sizeof(key->m));
+ }
+ 
+ /* Leave an empty but usable cache behind: callers keep walking the MRU list

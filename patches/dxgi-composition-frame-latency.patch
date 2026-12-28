@@ -1,0 +1,101 @@
+diff --git a/dlls/dxgi/dxgi_private.h b/dlls/dxgi/dxgi_private.h
+index db28bd0..39e33e8 100644
+--- a/dlls/dxgi/dxgi_private.h
++++ b/dlls/dxgi/dxgi_private.h
+@@ -196,6 +196,7 @@ struct d3d11_swapchain
+     LONG present_count;
+     LONG in_set_fullscreen_state;
+     HANDLE frame_latency_event;
++    PTP_TIMER frame_latency_timer;
+     DXGI_ALPHA_MODE alpha_mode;
+     /* Thread of the most recent Present().  The DComp reblit timer runs on the
+      * target window's thread and only presents when that is the same thread. */
+diff --git a/dlls/dxgi/swapchain.c b/dlls/dxgi/swapchain.c
+index 0ece4fb..603a75e 100644
+--- a/dlls/dxgi/swapchain.c
++++ b/dlls/dxgi/swapchain.c
+@@ -264,6 +264,12 @@ static ULONG STDMETHODCALLTYPE d3d11_swapchain_Release(IDXGISwapChain4 *iface)
+         IWineDXGIDevice *device = swapchain->device;
+         if (swapchain->flip_hwnd)
+             NtUserAddFlipContent(swapchain->flip_hwnd, -1);
++        if (swapchain->frame_latency_timer)
++        {
++            SetThreadpoolTimer(swapchain->frame_latency_timer, NULL, 0, 0);
++            WaitForThreadpoolTimerCallbacks(swapchain->frame_latency_timer, TRUE);
++            CloseThreadpoolTimer(swapchain->frame_latency_timer);
++        }
+         if (swapchain->frame_latency_event)
+             CloseHandle(swapchain->frame_latency_event);
+         if (swapchain->target)
+@@ -391,6 +397,62 @@ static HRESULT STDMETHODCALLTYPE d3d11_swapchain_GetDevice(IDXGISwapChain4 *ifac
+ 
+ /* IDXGISwapChain1 methods */
+ 
++static unsigned int dxgi_refresh_rate(void)
++{
++    static unsigned int rate;
++    DEVMODEW mode = {.dmSize = sizeof(mode)};
++
++    if (rate)
++        return rate;
++    if (EnumDisplaySettingsW(NULL, ENUM_CURRENT_SETTINGS, &mode) && mode.dmDisplayFrequency > 1)
++        rate = mode.dmDisplayFrequency;
++    else
++        rate = 60;
++    return rate;
++}
++
++static void CALLBACK d3d11_swapchain_frame_retired(TP_CALLBACK_INSTANCE *instance, void *context, TP_TIMER *timer)
++{
++    struct d3d11_swapchain *swapchain = context;
++
++    SetEvent(swapchain->frame_latency_event);
++}
++
++/* On Windows the frame latency object is signalled when a queued frame
++ * retires, which with a sync interval is on a vertical blank.  A composition
++ * swapchain presents into memory here, with no vertical blank to wait for, so
++ * signalling it as soon as Present() returns lets an application that paces
++ * itself on the object -- JUCE 8 renders each frame when it fires -- draw
++ * unthrottled, and several such windows on one GUI thread then saturate it. */
++static void d3d11_swapchain_signal_frame_latency(struct d3d11_swapchain *swapchain, unsigned int sync_interval)
++{
++    LARGE_INTEGER freq, now;
++    LONGLONG period, wait;
++    ULARGE_INTEGER due;
++    FILETIME due_time;
++    PTP_TIMER timer;
++
++    if (sync_interval && swapchain->comp_wnd && !swapchain->frame_latency_timer
++            && (timer = CreateThreadpoolTimer(d3d11_swapchain_frame_retired, swapchain, NULL))
++            && InterlockedCompareExchangePointer((void * volatile *)&swapchain->frame_latency_timer, timer, NULL))
++        CloseThreadpoolTimer(timer);
++
++    if (!sync_interval || !swapchain->comp_wnd || !swapchain->frame_latency_timer)
++    {
++        SetEvent(swapchain->frame_latency_event);
++        return;
++    }
++
++    QueryPerformanceFrequency(&freq);
++    QueryPerformanceCounter(&now);
++    period = freq.QuadPart / dxgi_refresh_rate();
++    wait = period * sync_interval - now.QuadPart % period;
++    due.QuadPart = -(wait * 10000000 / freq.QuadPart);
++    due_time.dwLowDateTime = due.LowPart;
++    due_time.dwHighDateTime = due.HighPart;
++    SetThreadpoolTimer(swapchain->frame_latency_timer, &due_time, 0, 0);
++}
++
+ static HRESULT d3d11_swapchain_present(struct d3d11_swapchain *swapchain,
+         unsigned int sync_interval, unsigned int flags)
+ {
+@@ -425,7 +487,7 @@ static HRESULT d3d11_swapchain_present(struct d3d11_swapchain *swapchain,
+         d3d11_swapchain_mark_flip_content(swapchain);
+ 
+         if (swapchain->frame_latency_event)
+-            SetEvent(swapchain->frame_latency_event);
++            d3d11_swapchain_signal_frame_latency(swapchain, sync_interval);
+     }
+     return hr;
+ }

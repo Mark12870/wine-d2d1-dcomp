@@ -1,0 +1,269 @@
+diff --git a/dlls/d2d1/d2d1_private.h b/dlls/d2d1/d2d1_private.h
+index cfdb595..0ae3e9a 100644
+--- a/dlls/d2d1/d2d1_private.h
++++ b/dlls/d2d1/d2d1_private.h
+@@ -419,6 +419,29 @@ struct d2d_glyph_mask
+     BOOL no_buffer;
+ };
+ 
++#define D2D_FILL_AA_CACHE_ENTRIES 256
++#define D2D_FILL_AA_CACHE_BYTES (32 * 1024 * 1024)
++
++/* The antialiased fill mesh of a geometry under a transform, kept for the next
++ * frame that fills the same shape in the same place. */
++struct d2d_fill_aa_entry
++{
++    UINT64 hash;
++    BYTE *key;
++    size_t key_size;
++    void *vertices;
++    size_t vertices_size;
++    BYTE *curve_skip;
++    size_t curve_count;
++};
++
++struct d2d_fill_aa_cache
++{
++    struct d2d_fill_aa_entry entries[D2D_FILL_AA_CACHE_ENTRIES];
++    unsigned int count, next;
++    size_t bytes;
++};
++
+ struct d2d_device_context
+ {
+     ID2D1DeviceContext6 ID2D1DeviceContext6_iface;
+@@ -524,6 +547,7 @@ struct d2d_device_context
+     /* Shared glyph coverage mask, claimed and returned around one glyph run
+      * the way the rectangle geometry is. */
+     struct d2d_glyph_mask *glyph_mask_cache;
++    struct d2d_fill_aa_cache *recent_fill_aa_cache;
+     ID3D11SamplerState *sampler_states
+             [D2D_SAMPLER_INTERPOLATION_MODE_COUNT]
+             [D2D_SAMPLER_EXTEND_MODE_COUNT]
+diff --git a/dlls/d2d1/device.c b/dlls/d2d1/device.c
+index 2bc2526..0d0cd76 100644
+--- a/dlls/d2d1/device.c
++++ b/dlls/d2d1/device.c
+@@ -560,6 +560,24 @@ static inline struct d2d_device_context *impl_from_ID2D1DeviceContext(ID2D1Devic
+     return CONTAINING_RECORD(iface, struct d2d_device_context, ID2D1DeviceContext6_iface);
+ }
+ 
++static void d2d_fill_aa_entry_clear(struct d2d_fill_aa_cache *cache, struct d2d_fill_aa_entry *entry)
++{
++    cache->bytes -= entry->key_size + entry->vertices_size + entry->curve_count;
++    free(entry->key);
++    free(entry->vertices);
++    free(entry->curve_skip);
++    memset(entry, 0, sizeof(*entry));
++}
++
++static void d2d_fill_aa_cache_destroy(struct d2d_fill_aa_cache *cache)
++{
++    unsigned int i;
++
++    for (i = 0; i < cache->count; ++i)
++        d2d_fill_aa_entry_clear(cache, &cache->entries[i]);
++    free(cache);
++}
++
+ static void d2d_glyph_mask_destroy(struct d2d_glyph_mask *mask)
+ {
+     if (mask->brush)
+@@ -703,6 +721,8 @@ static ULONG STDMETHODCALLTYPE d2d_device_context_inner_Release(IUnknown *iface)
+         }
+         if (context->glyph_mask_cache)
+             d2d_glyph_mask_destroy(context->glyph_mask_cache);
++        if (context->recent_fill_aa_cache)
++            d2d_fill_aa_cache_destroy(context->recent_fill_aa_cache);
+         for (i = 0; i < D2D_SHAPE_TYPE_COUNT; ++i)
+         {
+             ID3D11VertexShader_Release(context->shape_resources[i].vs);
+@@ -6963,6 +6983,179 @@ done:
+         d2d_fill_aa_mesh_free(displaced);
+ }
+ 
++struct d2d_fill_aa_key
++{
++    D2D1_MATRIX_3X2_F transform, geometry_transform;
++    float dpi_x, dpi_y;
++    D2D1_SIZE_U pixel_size;
++    size_t vertex_count, face_count, bezier_vertex_count, arc_vertex_count;
++};
++
++static BYTE *d2d_fill_aa_key_create(const struct d2d_device_context *context,
++        const struct d2d_geometry *geometry, const struct d2d_fill *fill, size_t *size)
++{
++    size_t vertices = fill->vertex_count * sizeof(*fill->vertices);
++    size_t faces = fill->face_count * sizeof(*fill->faces);
++    size_t beziers = fill->bezier_vertex_count * sizeof(*fill->bezier_vertices);
++    size_t arcs = fill->arc_vertex_count * sizeof(*fill->arc_vertices);
++    struct d2d_fill_aa_key header;
++    BYTE *key, *p;
++
++    memset(&header, 0, sizeof(header));
++    header.transform = context->drawing_state.transform;
++    header.geometry_transform = geometry->transform;
++    header.dpi_x = context->desc.dpiX;
++    header.dpi_y = context->desc.dpiY;
++    header.pixel_size = context->pixel_size;
++    header.vertex_count = fill->vertex_count;
++    header.face_count = fill->face_count;
++    header.bezier_vertex_count = fill->bezier_vertex_count;
++    header.arc_vertex_count = fill->arc_vertex_count;
++
++    *size = sizeof(header) + vertices + faces + beziers + arcs;
++    if (!(p = key = malloc(*size)))
++        return NULL;
++    memcpy(p, &header, sizeof(header));
++    p += sizeof(header);
++    if (vertices)
++        memcpy(p, fill->vertices, vertices);
++    p += vertices;
++    if (faces)
++        memcpy(p, fill->faces, faces);
++    p += faces;
++    if (beziers)
++        memcpy(p, fill->bezier_vertices, beziers);
++    p += beziers;
++    if (arcs)
++        memcpy(p, fill->arc_vertices, arcs);
++    return key;
++}
++
++static UINT64 d2d_fill_aa_key_hash(const BYTE *key, size_t size)
++{
++    UINT64 hash = 0xcbf29ce484222325ull;
++    size_t i;
++
++    for (i = 0; i + 8 <= size; i += 8)
++    {
++        UINT64 word;
++
++        memcpy(&word, key + i, sizeof(word));
++        hash = (hash ^ word) * 0x100000001b3ull;
++    }
++    for (; i < size; ++i)
++        hash = (hash ^ key[i]) * 0x100000001b3ull;
++    return hash;
++}
++
++static struct d2d_fill_aa_entry *d2d_fill_aa_cache_slot(struct d2d_fill_aa_cache *cache, size_t size)
++{
++    struct d2d_fill_aa_entry *entry;
++
++    if (cache->count < D2D_FILL_AA_CACHE_ENTRIES && cache->bytes + size <= D2D_FILL_AA_CACHE_BYTES)
++        return &cache->entries[cache->count++];
++
++    do
++    {
++        entry = &cache->entries[cache->next];
++        cache->next = (cache->next + 1) % cache->count;
++        d2d_fill_aa_entry_clear(cache, entry);
++    } while (cache->bytes + size > D2D_FILL_AA_CACHE_BYTES);
++    return entry;
++}
++
++static void *d2d_memdup(const void *data, size_t size)
++{
++    void *copy;
++
++    if (!size || !(copy = malloc(size)))
++        return NULL;
++    return memcpy(copy, data, size);
++}
++
++/* The mesh depends only on the fill, the transforms, the DPI and the target
++ * size, so a shape filled again unchanged reuses the mesh built for it last
++ * time. Unlike the meshes of a realization, these are keyed by the contents of
++ * the fill: an application that creates its paths again for every frame gets
++ * new geometries at addresses that freed ones had. */
++static BOOL d2d_device_context_fill_aa_expand_recent(struct d2d_device_context *render_target,
++        const struct d2d_geometry *geometry, const struct d2d_fill *fill,
++        struct d2d_fill_aa_vertex **out, size_t *out_count, BYTE **curve_skip)
++{
++    size_t curve_count = (fill->bezier_vertex_count + fill->arc_vertex_count) / 3;
++    struct d2d_fill closed = {0};
++    struct d2d_fill_aa_cache *cache;
++    struct d2d_fill_aa_entry *entry;
++    size_t key_size, vertices_size;
++    BYTE *key = NULL;
++    UINT64 hash = 0;
++    unsigned int i;
++    BOOL ret;
++
++    if (!(cache = InterlockedExchangePointer((void **)&render_target->recent_fill_aa_cache, NULL)))
++        cache = calloc(1, sizeof(*cache));
++    if (cache && (key = d2d_fill_aa_key_create(render_target, geometry, fill, &key_size)))
++    {
++        hash = d2d_fill_aa_key_hash(key, key_size);
++        for (i = 0; i < cache->count; ++i)
++        {
++            entry = &cache->entries[i];
++            if (entry->hash != hash || entry->key_size != key_size || memcmp(entry->key, key, key_size))
++                continue;
++
++            *out_count = 0;
++            *curve_skip = NULL;
++            if (!(*out = d2d_memdup(entry->vertices, entry->vertices_size)))
++                break;
++            if (entry->curve_skip && !(*curve_skip = d2d_memdup(entry->curve_skip, entry->curve_count)))
++            {
++                free(*out);
++                *out = NULL;
++                break;
++            }
++            *out_count = entry->vertices_size / sizeof(**out);
++            ret = TRUE;
++            goto done;
++        }
++    }
++
++    ret = d2d_device_context_fill_aa_expand_mesh(render_target, geometry, fill, &closed, out, out_count, curve_skip);
++    free(closed.vertices);
++    free(closed.faces);
++
++    vertices_size = ret ? *out_count * sizeof(**out) : 0;
++    if (key && vertices_size && key_size + vertices_size + curve_count <= D2D_FILL_AA_CACHE_BYTES / 16)
++    {
++        void *vertices = d2d_memdup(*out, vertices_size);
++        BYTE *skip = *curve_skip ? d2d_memdup(*curve_skip, curve_count) : NULL;
++
++        if (vertices && (skip || !*curve_skip || !curve_count))
++        {
++            entry = d2d_fill_aa_cache_slot(cache, key_size + vertices_size + (skip ? curve_count : 0));
++            entry->hash = hash;
++            entry->key = key;
++            entry->key_size = key_size;
++            entry->vertices = vertices;
++            entry->vertices_size = vertices_size;
++            entry->curve_skip = skip;
++            entry->curve_count = skip ? curve_count : 0;
++            cache->bytes += key_size + vertices_size + entry->curve_count;
++            key = NULL;
++        }
++        else
++        {
++            free(vertices);
++            free(skip);
++        }
++    }
++
++done:
++    free(key);
++    if (cache && (cache = InterlockedExchangePointer((void **)&render_target->recent_fill_aa_cache, cache)))
++        d2d_fill_aa_cache_destroy(cache);
++    return ret;
++}
++
+ static BOOL d2d_device_context_fill_aa_expand(struct d2d_device_context *render_target,
+         const struct d2d_geometry *geometry, const struct d2d_fill *fill,
+         struct d2d_fill_aa_vertex **out, size_t *out_count, BYTE **curve_skip)
+@@ -6972,6 +7165,8 @@ static BOOL d2d_device_context_fill_aa_expand(struct d2d_device_context *render_
+     struct d2d_fill closed = {0};
+     BOOL ret;
+ 
++    if (!cache)
++        return d2d_device_context_fill_aa_expand_recent(render_target, geometry, fill, out, out_count, curve_skip);
+     if (cache && !d2d_fill_aa_mesh_key_init(&key, render_target, geometry, fill))
+         cache = NULL;
+     if (cache && d2d_fill_aa_mesh_cache_get(cache, &key, out, out_count, curve_skip))
